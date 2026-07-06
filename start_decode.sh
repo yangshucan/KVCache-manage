@@ -52,5 +52,4 @@ python -m sglang.launch_server \
     --hicache-io-backend direct \
     --hicache-mem-layout page_first_direct \
     --disaggregation-decode-enable-radix-cache \
-    --disaggregation-decode-enable-offload-kvcache \
     --enable-cache-report

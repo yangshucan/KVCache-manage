@@ -32,6 +32,13 @@ from typing import Dict, List, Optional, Tuple
 import numpy as np
 import requests
 
+# tokenizer 用于理论 cache 命中率分析
+try:
+    from transformers import AutoTokenizer
+    HAS_TRANSFORMERS = True
+except ImportError:
+    HAS_TRANSFORMERS = False
+
 # 默认地址与 test_router.py 一致
 ROUTER_URL = "http://localhost:8000"
 
@@ -67,8 +74,14 @@ def build_requests(
     num_requests: int = 0,
     context_limit: int = 0,
     shuffle: bool = True,
-) -> List[Tuple[str, str, str, int]]:
-    """从 LooGLE 数据构建请求列表，默认 shuffle (匹配 SGLang bench 行为)。"""
+) -> Tuple[List[Tuple[str, str, str, int]], Dict[str, str]]:
+    """从 LooGLE 数据构建请求列表，默认 shuffle (匹配 SGLang bench 行为)。
+
+    Returns:
+        (requests_list, doc_contexts)
+        - requests_list: [(prompt, answer, doc_id, qa_idx), ...]
+        - doc_contexts: {doc_id: raw_context_str}  用于理论 cache 分析
+    """
     # 按 doc_id 分组
     doc_groups: Dict[str, List[dict]] = {}
     for item in data:
@@ -82,6 +95,7 @@ def build_requests(
     print(f"[Data] 每文档问题数: max={doc_stats[0]}, median={doc_stats[len(doc_stats)//2]}, min={doc_stats[-1]}")
 
     requests = []
+    doc_contexts: Dict[str, str] = {}
     doc_ids = list(doc_groups.keys())
 
     for doc_id in doc_ids:
@@ -89,6 +103,7 @@ def build_requests(
         context = items[0].get("context", "")
         if context_limit > 0:
             context = context[:context_limit]
+        doc_contexts[doc_id] = context
 
         for qa_idx, item in enumerate(items[:max_qa_per_doc]):
             question = item.get("question", "")
@@ -111,7 +126,72 @@ def build_requests(
     print(f"[Data] 构建了 {len(requests)} 条请求 "
           f"(shared_prefix={shared_prefix}, max_qa_per_doc={max_qa_per_doc}, "
           f"shuffle={shuffle})")
-    return requests
+    return requests, doc_contexts
+
+
+# ---------------------------------------------------------------------------
+# 理论 Cache 命中率分析
+# ---------------------------------------------------------------------------
+
+def analyze_theoretical_cache(
+    requests_list: List[Tuple[str, str, str, int]],
+    doc_contexts: Dict[str, str],
+    tokenizer,
+) -> List[int]:
+    """计算每条请求的理论最大 cache 命中 token 数。
+
+    模型假设:
+      - 同 doc_id 的请求共享 context（前缀）。每文档有 1 条冷启动（0 缓存），
+        其余 k-1 条理论上可命中全部 context tokens。
+      - 理论最大值只取决于"这批请求中每个 doc 有几条"，与请求顺序（shuffle）无关。
+      - 不考虑 KV cache 容量限制和淘汰策略。
+
+    Returns:
+        theoretical_cached: 与 requests_list 等长的列表，每条请求的理论缓存 token 数。
+    """
+    if tokenizer is None:
+        return [0] * len(requests_list)
+
+    # 预计算每个 doc 的 context token 数
+    doc_ctx_tokens: Dict[str, int] = {}
+    for doc_id, context in doc_contexts.items():
+        doc_ctx_tokens[doc_id] = len(tokenizer.encode(context))
+
+    # 预计算每条请求的 prompt token 数
+    prompt_tokens_list = [len(tokenizer.encode(prompt)) for prompt, _, _, _ in requests_list]
+
+    # 按 doc_id 分组（用 list 保持稳定，避免 set 导致的顺序差异）
+    from collections import OrderedDict
+    doc_indices: Dict[str, List[int]] = OrderedDict()
+    for i, (_, _, doc_id, _) in enumerate(requests_list):
+        doc_indices.setdefault(doc_id, []).append(i)
+
+    # 每条请求的理论缓存：同 doc 的第 1 条冷启动，其余全命中
+    theoretical_cached = [0] * len(requests_list)
+    for doc_id, indices in doc_indices.items():
+        ctx_tok = doc_ctx_tokens.get(doc_id, 0)
+        for rank, idx in enumerate(indices):
+            if rank > 0:  # 首个请求冷启动，后续请求命中 context
+                theoretical_cached[idx] = ctx_tok
+
+    # 打印理论分析摘要
+    total_prompt = sum(prompt_tokens_list)
+    total_theoretical = sum(theoretical_cached)
+    theoretical_rate = total_theoretical / total_prompt * 100 if total_prompt > 0 else 0
+
+    unique_docs = len(doc_indices)
+    multi_req_docs = sum(1 for indices in doc_indices.values() if len(indices) > 1)
+
+    print(f"\n[理论 Cache 分析]")
+    print(f"  请求总数:          {len(requests_list)}")
+    print(f"  涉及唯一文档数:    {unique_docs}")
+    print(f"  有多请求的文档数:  {multi_req_docs}")
+    print(f"  总 prompt tokens:  {total_prompt:,}")
+    print(f"  总理论缓存 tokens: {total_theoretical:,}")
+    print(f"  理论最大命中率:    {theoretical_rate:.1f}%")
+    print(f"  (假设: 每文档 1 条冷启动，其余 k-1 条 context 全命中，与 shuffle 顺序无关)")
+
+    return theoretical_cached
 
 
 # ---------------------------------------------------------------------------
@@ -321,18 +401,22 @@ class AtomicCounter:
 def run_online(
     requests_list: List[Tuple[str, str, str, int]],
     args,
+    theoretical_list: List[int] = None,
 ) -> List[dict]:
     """Online 模式: 按 Poisson 到达速率并发发送请求。
 
     使用 ThreadPoolExecutor + Semaphore 控制并发数。
     请求按 Poisson 过程到达，到达间隔 = Exponential(1/rate)。
     """
+    if theoretical_list is None:
+        theoretical_list = [0] * len(requests_list)
+
     num = len(requests_list)
     semaphore = threading.Semaphore(args.max_concurrency)
     results: List[Optional[dict]] = [None] * num
     completed = AtomicCounter()
 
-    def _worker(idx: int, prompt: str, expected: str, doc_id: str, qa_idx: int):
+    def _worker(idx: int, prompt: str, expected: str, doc_id: str, qa_idx: int, theo_cached: int):
         """单个请求的工作线程。等待 semaphore → 发送请求 → 释放 semaphore。"""
         with semaphore:
             result = send_chat_request(
@@ -347,6 +431,7 @@ def run_online(
         result["index"] = idx
         result["doc_id"] = doc_id
         result["qa_idx"] = qa_idx
+        result["theoretical_cached"] = theo_cached
         results[idx] = result
 
         n = completed.inc()
@@ -355,11 +440,14 @@ def run_online(
                 result["cached_tokens"] / result["prompt_tokens"] * 100
                 if result["prompt_tokens"] > 0 else 0
             )
+            theo_cached = result.get("theoretical_cached", 0)
+            theo_rate = theo_cached / result["prompt_tokens"] * 100 if result["prompt_tokens"] > 0 else 0
+            theo_str = f"theo={theo_rate:.0f}%" if theo_cached > 0 else ""
             print(f"[{n:>4}/{num}] #{idx} "
                   f"TTFT={result['ttft_ms']:.0f}ms  "
                   f"TPOT={result['tpot_ms']:.0f}ms  "
                   f"cache={result['cached_tokens']}/{result['prompt_tokens']}"
-                  f"({c_rate:.0f}%)  "
+                  f"({c_rate:.0f}%)  {theo_str}  "
                   f"out={result['completion_tokens']}tok  "
                   f"E2E={result['e2e_ms']:.0f}ms")
         else:
@@ -383,7 +471,8 @@ def run_online(
             elif i == 0:
                 next_arrival = time.perf_counter()
 
-            futures.append(pool.submit(_worker, i, prompt, expected, doc_id, qa_idx))
+            futures.append(pool.submit(_worker, i, prompt, expected, doc_id, qa_idx,
+                                        theoretical_list[i]))
 
         # 等待所有完成
         concurrent.futures.wait(futures)
@@ -402,8 +491,12 @@ def run_online(
 def run_offline(
     requests_list: List[Tuple[str, str, str, int]],
     args,
+    theoretical_list: List[int] = None,
 ) -> List[dict]:
     """Offline 模式: 顺序逐条发送 (batch_size=1, 用于调试验证)。"""
+    if theoretical_list is None:
+        theoretical_list = [0] * len(requests_list)
+
     results: List[dict] = []
 
     print(f"\n[Offline] 顺序发送 {len(requests_list)} 条请求...")
@@ -432,6 +525,7 @@ def run_offline(
         result["index"] = i
         result["doc_id"] = doc_id
         result["qa_idx"] = qa_idx
+        result["theoretical_cached"] = theoretical_list[i]
         results.append(result)
 
         if result["success"]:
@@ -439,11 +533,14 @@ def run_offline(
                 result["cached_tokens"] / result["prompt_tokens"] * 100
                 if result["prompt_tokens"] > 0 else 0
             )
+            theo_cached_off = result.get("theoretical_cached", 0)
+            theo_rate_off = theo_cached_off / result["prompt_tokens"] * 100 if result["prompt_tokens"] > 0 else 0
+            theo_str_off = f"theo={theo_rate_off:.0f}%" if theo_cached_off > 0 else ""
             print(
                 f"TTFT={result['ttft_ms']:.0f}ms  "
                 f"TPOT={result['tpot_ms']:.0f}ms  "
                 f"cache={result['cached_tokens']}/{result['prompt_tokens']}"
-                f"({c_rate:.0f}%)  "
+                f"({c_rate:.0f}%)  {theo_str_off}  "
                 f"out={result['completion_tokens']}tok  "
                 f"E2E={result['e2e_ms']:.0f}ms"
             )
@@ -554,6 +651,28 @@ def print_results(results: List[dict], total_time_s: float, args):
     print(f"    Per-request Median: {statistics.median(per_req_rates)*100:.1f}%")
     print(f"    Per-request P90:    {percentile(per_req_rates, 0.9)*100:.1f}%")
 
+    # ── 理论 vs 实际对比 ──
+    if any(r.get("theoretical_cached", 0) > 0 for r in success):
+        total_theoretical = sum(r.get("theoretical_cached", 0) for r in success)
+        theoretical_rate = total_theoretical / total_input * 100 if total_input > 0 else 0
+        actual_vs_theoretical = (
+            total_cached / total_theoretical * 100 if total_theoretical > 0 else 0
+        )
+
+        per_req_theo = sorted([
+            r.get("theoretical_cached", 0) / r["prompt_tokens"] if r["prompt_tokens"] > 0 else 0
+            for r in success
+        ])
+
+        print(f"\n  📊 理论 vs 实际 Cache 命中率")
+        print(f"    理论最大 Overall:        {theoretical_rate:.1f}%  ({total_theoretical:,} / {total_input:,})")
+        print(f"    实际 Overall:            {overall_cache_rate:.1f}%  ({total_cached:,} / {total_input:,})")
+        print(f"    实际 / 理论:             {actual_vs_theoretical:.1f}%")
+        print(f"    理论 Per-request Mean:   {statistics.mean(per_req_theo)*100:.1f}%")
+        print(f"    实际 Per-request Mean:   {statistics.mean(per_req_rates)*100:.1f}%")
+        print(f"    理论 Per-request Median: {statistics.median(per_req_theo)*100:.1f}%")
+        print(f"    实际 Per-request Median: {statistics.median(per_req_rates)*100:.1f}%")
+
     print(f"\n  ⏱️  TTFT (Time To First Token)")
     print(f"    Mean:    {statistics.mean(sorted_ttft):>8.0f} ms")
     print(f"    Median:  {statistics.median(sorted_ttft):>8.0f} ms")
@@ -596,8 +715,13 @@ def print_results(results: List[dict], total_time_s: float, args):
                 "prompt_tokens": r["prompt_tokens"],
                 "completion_tokens": r["completion_tokens"],
                 "cached_tokens": r["cached_tokens"],
+                "theoretical_cached": r.get("theoretical_cached", 0),
                 "cache_hit_rate": (
                     r["cached_tokens"] / r["prompt_tokens"]
+                    if r["prompt_tokens"] > 0 else 0
+                ),
+                "theoretical_cache_rate": (
+                    r.get("theoretical_cached", 0) / r["prompt_tokens"]
                     if r["prompt_tokens"] > 0 else 0
                 ),
                 "ttft_ms": round(r["ttft_ms"], 2),
@@ -630,7 +754,16 @@ def print_results(results: List[dict], total_time_s: float, args):
             "total_input_tokens": total_input,
             "total_output_tokens": total_output,
             "total_cached_tokens": total_cached,
+            "total_theoretical_cached_tokens": sum(r.get("theoretical_cached", 0) for r in success),
             "overall_cache_hit_rate": round(overall_cache_rate / 100, 4),
+            "theoretical_max_cache_rate": round(
+                sum(r.get("theoretical_cached", 0) for r in success) / total_input
+                if total_input > 0 else 0, 4
+            ),
+            "actual_vs_theoretical": round(
+                total_cached / sum(r.get("theoretical_cached", 0) for r in success)
+                if sum(r.get("theoretical_cached", 0) for r in success) > 0 else 0, 4
+            ),
             "per_request_cache_hit_mean": round(statistics.mean(per_req_rates), 4),
             "per_request_cache_hit_median": round(statistics.median(per_req_rates), 4),
             "throughput_req_s": round(len(success) / total_time_s, 2),
@@ -776,6 +909,17 @@ def main():
         help="禁用请求打散 (默认会 shuffle，与 SGLang bench 行为一致)",
     )
 
+    # 理论分析参数
+    parser.add_argument(
+        "--tokenizer-path", type=str, default="Qwen/Qwen3-0.6B",
+        help="Tokenizer 模型路径，用于理论 cache 命中率分析 "
+             "(默认: Qwen/Qwen3-0.6B)",
+    )
+    parser.add_argument(
+        "--no-theoretical", action="store_true",
+        help="跳过理论 cache 命中率分析",
+    )
+
     # 工具参数
     parser.add_argument(
         "--health", action="store_true",
@@ -793,7 +937,7 @@ def main():
             print(f"[ERROR] 数据集不存在: {args.dataset_path}")
             sys.exit(1)
         data = load_loogle(args.dataset_path)
-        requests_list = build_requests(
+        requests_list, doc_contexts = build_requests(
             data,
             shared_prefix=args.shared_prefix,
             max_qa_per_doc=args.max_qa_per_doc,
@@ -840,7 +984,7 @@ def main():
     data = load_loogle(args.dataset_path)
 
     # ── 构建请求 ──
-    requests_list = build_requests(
+    requests_list, doc_contexts = build_requests(
         data,
         shared_prefix=args.shared_prefix,
         max_qa_per_doc=args.max_qa_per_doc,
@@ -852,6 +996,31 @@ def main():
         print("[ERROR] 未能构建任何请求")
         sys.exit(1)
 
+    # ── 理论 Cache 命中率分析 ──
+    theoretical_list: List[int] = []
+    if not args.no_theoretical:
+        tokenizer = None
+        if HAS_TRANSFORMERS:
+            try:
+                print(f"[Tokenizer] 加载 {args.tokenizer_path} ...")
+                tokenizer = AutoTokenizer.from_pretrained(
+                    args.tokenizer_path, trust_remote_code=True
+                )
+                print(f"[Tokenizer] 加载成功")
+            except Exception as e:
+                print(f"[Tokenizer] 加载失败: {e}")
+                print("[Tokenizer] 将跳过理论分析，仅进行实际测试")
+        else:
+            print("[Tokenizer] transformers 未安装，跳过理论分析")
+            print("[Tokenizer] 安装: pip install transformers")
+
+        if tokenizer is not None:
+            theoretical_list = analyze_theoretical_cache(
+                requests_list, doc_contexts, tokenizer
+            )
+    else:
+        print("[理论分析] 已跳过 (--no-theoretical)")
+
     # ── 清空 Cache（默认总是清空 prefill + decode 两侧）──
     if not args.no_flush_cache:
         flush_cache(prefill_url=args.prefill_url, decode_url=args.decode_url)
@@ -862,10 +1031,10 @@ def main():
 
     if args.request_rate is not None:
         # Online 并发模式
-        results = run_online(requests_list, args)
+        results = run_online(requests_list, args, theoretical_list)
     else:
         # Offline 顺序模式
-        results = run_offline(requests_list, args)
+        results = run_offline(requests_list, args, theoretical_list)
 
     t_bench_end = time.perf_counter()
     total_time = t_bench_end - t_bench_start
